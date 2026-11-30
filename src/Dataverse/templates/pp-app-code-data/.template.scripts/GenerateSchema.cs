@@ -72,34 +72,22 @@ foreach (var attr in entityNode.Element("attributes").Elements("attribute"))
     if (maxLenEl != null && int.TryParse(maxLenEl.Value, out int ml))
         info.MaxLength = ml;
 
-    // Parse inline option sets
+    // Parse inline option sets (picklist, multi-select, state, status and the two options of a bit)
     var optEl = attr.Element("optionset");
     if (optEl != null)
     {
-        info.Options = new List<(int val, string label)>();
+        info.Options = new List<(int val, string label, string color)>();
         info.OptionSetDisplayName = optEl.Element("displaynames")?.Elements("displayname")
             .FirstOrDefault(e => e.Attribute("languagecode")?.Value == "1033")
             ?.Attribute("description")?.Value ?? info.DisplayName;
         info.IsGlobalOptionSet = false;
 
         foreach (var s in optEl.Descendants("state"))
-        {
-            var v = int.Parse(s.Attribute("value").Value);
-            var l = s.Descendants("label").FirstOrDefault()?.Attribute("description")?.Value ?? "";
-            info.Options.Add((v, l));
-        }
+            info.Options.Add(ParseOption(s));
         foreach (var s in optEl.Descendants("status"))
-        {
-            var v = int.Parse(s.Attribute("value").Value);
-            var l = s.Descendants("label").FirstOrDefault()?.Attribute("description")?.Value ?? "";
-            info.Options.Add((v, l));
-        }
+            info.Options.Add(ParseOption(s));
         foreach (var o in optEl.Elements("options").Elements("option"))
-        {
-            var v = int.Parse(o.Attribute("value").Value);
-            var l = o.Descendants("label").FirstOrDefault()?.Attribute("description")?.Value ?? "";
-            info.Options.Add((v, l));
-        }
+            info.Options.Add(ParseOption(o));
     }
 
     // Global option set
@@ -111,16 +99,12 @@ foreach (var attr in entityNode.Element("attributes").Elements("attribute"))
         if (File.Exists(globalPath))
         {
             var gDoc = XDocument.Load(globalPath);
-            info.Options = new List<(int val, string label)>();
+            info.Options = new List<(int val, string label, string color)>();
             info.OptionSetDisplayName = gDoc.Root.Element("displaynames")?.Elements("displayname")
                 .FirstOrDefault(e => e.Attribute("languagecode")?.Value == "1033")
                 ?.Attribute("description")?.Value ?? info.DisplayName;
             foreach (var o in gDoc.Root.Elements("options").Elements("option"))
-            {
-                var v = int.Parse(o.Attribute("value").Value);
-                var l = o.Descendants("label").FirstOrDefault()?.Attribute("description")?.Value ?? "";
-                info.Options.Add((v, l));
-            }
+                info.Options.Add(ParseOption(o));
         }
     }
 
@@ -134,28 +118,77 @@ foreach (var attr in entityNode.Element("attributes").Elements("attribute"))
 var properties = new SortedDictionary<string, JsonObject>();
 var requiredFields = new SortedSet<string>();
 
-// Type mapping
+// ── Parse relationships ───────────────────────────────────────────────────────
+// A lookup's target table and its navigation property live in the solution's relationship files, not in
+// Entity.xml. Every file is read: a relationship is stored under either of the two tables' names.
+var lookupTargets = new Dictionary<string, SortedSet<string>>(StringComparer.OrdinalIgnoreCase);
+var lookupNavigationProperties = new Dictionary<string, SortedSet<string>>(StringComparer.OrdinalIgnoreCase);
+var relationshipsPath = Path.Combine(solutionPath, "__solution-root-path__", "Other", "Relationships");
+if (Directory.Exists(relationshipsPath))
+{
+    foreach (var file in Directory.GetFiles(relationshipsPath, "*.xml"))
+    {
+        foreach (var rel in XDocument.Load(file).Descendants("EntityRelationship"))
+        {
+            if (rel.Element("EntityRelationshipType")?.Value != "OneToMany") continue;
+            if (!string.Equals(rel.Element("ReferencingEntityName")?.Value, entityName, StringComparison.OrdinalIgnoreCase)) continue;
+            var attributeName = rel.Element("ReferencingAttributeName")?.Value;
+            var target = rel.Element("ReferencedEntityName")?.Value;
+            if (string.IsNullOrEmpty(attributeName) || string.IsNullOrEmpty(target)) continue;
+
+            Add(lookupTargets, attributeName, target.ToLowerInvariant());
+            // The referencing side's role (type 1) names the single-valued navigation property, the
+            // one a "<navigation property>@odata.bind" sets
+            var navigationProperty = rel.Descendants("EntityRelationshipRole")
+                .FirstOrDefault(r => r.Element("RelationshipRoleType")?.Value == "1")
+                ?.Element("NavigationPropertyName")?.Value;
+            if (!string.IsNullOrEmpty(navigationProperty))
+                Add(lookupNavigationProperties, attributeName, navigationProperty);
+        }
+    }
+}
+
+// Type mapping: Entity.xml's attribute type to the AttributeTypeName Dataverse reports, which is what the
+// Power Apps CLI writes as x-ms-dataverse-type when it adds a data source from a live environment
 string MapType(string t) => t switch
 {
-    "lookup" => "LookupType",
-    "datetime" => "DateTimeType",
-    "int" => "IntegerType",
     "nvarchar" => "StringType",
+    "ntext" => "MemoType",
+    "int" => "IntegerType",
+    "bigint" => "BigIntType",
+    "decimal" => "DecimalType",
+    "float" => "DoubleType",
+    "money" => "MoneyType",
+    "bit" => "BooleanType",
+    "datetime" => "DateTimeType",
+    "lookup" => "LookupType",
+    "customer" => "CustomerType",
+    "owner" => "OwnerType",
     "primarykey" => "UniqueidentifierType",
+    "uniqueidentifier" => "UniqueidentifierType",
     "state" => "StateType",
     "status" => "StatusType",
     "picklist" => "PicklistType",
-    "owner" => "OwnerType",
+    "multiselectpicklist" => "MultiSelectPicklistType",
+    "image" => "ImageType",
+    "file" => "FileType",
+    "virtual" => "VirtualType",
+    "partylist" => "PartyListType",
+    "entityname" => "EntityNameType",
     _ => "StringType"
 };
 
+// x-ms-optionSetType: Dataverse's OptionSet.OptionSetType (a multi-select choice reports Picklist)
 string OptionSetType(string t) => t switch
 {
     "state" => "State",
     "status" => "Status",
-    "picklist" => "Picklist",
+    "bit" => "Boolean",
     _ => "Picklist"
 };
+
+bool HasOptionSet(string t) => t is "state" or "status" or "picklist" or "multiselectpicklist" or "bit";
+bool HasMaxLength(string t) => t is "nvarchar" or "ntext";
 
 // Schema name: system use PhysicalName, custom use logicalName, primarykey gets Id
 string SchemaName(AttrInfo a)
@@ -201,21 +234,33 @@ foreach (var a in attrs)
             prop["required"] = true;
             requiredFields.Add(a.LogicalName);
         }
-        if (a.Type == "nvarchar" && a.MaxLength > 0)
+        if (HasMaxLength(a.Type) && a.MaxLength > 0)
             prop["maxLength"] = a.MaxLength;
     }
 
+    // Lookups: the navigation property a "@odata.bind" sets, as the Power Apps CLI writes it, and the
+    // tables the lookup can point at (Dataverse's Targets), which the CLI's schema leaves out
+    if (a.Type == "lookup" || a.Type == "customer")
+    {
+        if (lookupNavigationProperties.TryGetValue(a.LogicalName, out var navigationProperties))
+            prop["x-ms-dataverse-navigation-properties"] = new JsonArray(navigationProperties.Select(n => (JsonNode)n).ToArray());
+        if (lookupTargets.TryGetValue(a.LogicalName, out var targets))
+            prop["x-ms-dataverse-targets"] = new JsonArray(targets.Select(t => (JsonNode)t).ToArray());
+    }
+
     // Option set fields
-    if ((a.Type == "state" || a.Type == "status" || a.Type == "picklist") && a.Options != null)
+    if (HasOptionSet(a.Type) && a.Options != null)
     {
         var enumArr = new JsonArray();
         var valArr = new JsonArray();
         var colorArr = new JsonArray();
-        foreach (var (v, l) in a.Options)
+        // A bit lists its two options as the CLI does: false first, then true
+        var orderedOptions = a.Type == "bit" ? a.Options.OrderBy(o => o.val).ToList() : a.Options;
+        foreach (var (v, l, c) in orderedOptions)
         {
             enumArr.Add(l);
             valArr.Add(v);
-            colorArr.Add((JsonNode)null);
+            colorArr.Add(string.IsNullOrEmpty(c) ? null : (JsonNode)c);
         }
         prop["enum"] = enumArr;
         prop["x-ms-enum-values"] = valArr;
@@ -233,7 +278,7 @@ foreach (var a in attrs)
     {
         // owneridname
         AddStringVirtual(properties, requiredFields, a.LogicalName + "name",
-            "OwnerIdName", readOnly: true, required: true, maxLen: 100);
+            "OwnerIdName", readOnly: true, required: true, maxLen: 100, attributeOf: a.LogicalName);
         // owneridtype
         var typeProp = new JsonObject
         {
@@ -248,18 +293,18 @@ foreach (var a in attrs)
         requiredFields.Add(a.LogicalName + "type");
         // owneridyominame
         AddStringVirtual(properties, requiredFields, a.LogicalName + "yominame",
-            "OwnerIdYomiName", readOnly: true, required: true, maxLen: 100);
+            "OwnerIdYomiName", readOnly: true, required: true, maxLen: 100, attributeOf: a.LogicalName);
     }
     else if (a.Type == "lookup" && !a.IsCustomField && !a.IsLogical && a.HasDisplayMask)
     {
         // {name}name
         AddStringVirtual(properties, requiredFields, a.LogicalName + "name",
-            a.PhysicalName + "Name", readOnly: true, required: false, maxLen: 100);
+            a.PhysicalName + "Name", readOnly: true, required: false, maxLen: 100, attributeOf: a.LogicalName);
         // yominame for user lookups
         if (systemUserLookups.Contains(a.LogicalName))
         {
             AddStringVirtual(properties, requiredFields, a.LogicalName + "yominame",
-                a.PhysicalName + "YomiName", readOnly: true, required: true, maxLen: 100);
+                a.PhysicalName + "YomiName", readOnly: true, required: true, maxLen: 100, attributeOf: a.LogicalName);
         }
     }
     else if (a.Type == "lookup" && !a.IsCustomField && !a.IsLogical && a.LogicalName == "owningbusinessunit")
@@ -270,18 +315,18 @@ foreach (var a in attrs)
     {
         // Custom lookup: {name}name
         AddStringVirtual(properties, requiredFields, a.LogicalName + "name",
-            a.LogicalName + "Name", readOnly: true, required: false, maxLen: 100);
+            a.LogicalName + "Name", readOnly: true, required: false, maxLen: 100, attributeOf: a.LogicalName);
     }
 
     // owningbusinessunitname for owningbusinessunit
     if (a.LogicalName == "owningbusinessunit")
     {
         AddStringVirtual(properties, requiredFields, "owningbusinessunitname",
-            "OwningBusinessUnitName", readOnly: true, required: true, maxLen: 100);
+            "OwningBusinessUnitName", readOnly: true, required: true, maxLen: 100, attributeOf: a.LogicalName);
     }
 
     // Option set name virtual
-    if (a.Type == "state" || a.Type == "status" || a.Type == "picklist")
+    if (HasOptionSet(a.Type))
     {
         string sn = a.IsCustomField ? a.LogicalName + "Name" : a.LogicalName + "Name";
         // For statecode/statuscode: statecodeName, statuscodeName
@@ -293,6 +338,7 @@ foreach (var a in attrs)
             ["x-ms-dataverse-attribute"] = a.LogicalName + "name",
             ["x-ms-dataverse-type"] = "VirtualType",
             ["x-ms-schema-name"] = (a.IsCustomField ? a.LogicalName : a.LogicalName) + "Name",
+            ["x-ms-dataverse-attribute-of"] = a.LogicalName,
             ["x-ms-read-only"] = true
         };
         properties[a.LogicalName + "name"] = virtualProp;
@@ -365,7 +411,7 @@ Console.WriteLine($"Generated: {outputFile}");
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 void AddStringVirtual(SortedDictionary<string, JsonObject> props, SortedSet<string> req,
-    string logicalName, string schemaName, bool readOnly, bool required, int maxLen)
+    string logicalName, string schemaName, bool readOnly, bool required, int maxLen, string attributeOf = null)
 {
     var p = new JsonObject
     {
@@ -375,10 +421,25 @@ void AddStringVirtual(SortedDictionary<string, JsonObject> props, SortedSet<stri
         ["x-ms-dataverse-type"] = "StringType",
         ["x-ms-schema-name"] = schemaName,
     };
+    // The column this one describes (a lookup's or owner's name), as Dataverse's AttributeOf reports it
+    if (attributeOf != null) p["x-ms-dataverse-attribute-of"] = attributeOf;
     if (readOnly) p["x-ms-read-only"] = true;
     if (required) { p["required"] = true; req.Add(logicalName); }
     if (maxLen > 0) p["maxLength"] = maxLen;
     props[logicalName] = p;
+}
+
+(int val, string label, string color) ParseOption(XElement option)
+{
+    var value = int.Parse(option.Attribute("value").Value);
+    var label = option.Descendants("label").FirstOrDefault()?.Attribute("description")?.Value ?? "";
+    return (value, label, option.Attribute("Color")?.Value);
+}
+
+void Add(Dictionary<string, SortedSet<string>> map, string key, string value)
+{
+    if (!map.TryGetValue(key, out var set)) map[key] = set = new SortedSet<string>(StringComparer.Ordinal);
+    set.Add(value);
 }
 
 class AttrInfo
@@ -394,7 +455,7 @@ class AttrInfo
     public bool HasDisplayMask;
     public string DisplayName;
     public int MaxLength;
-    public List<(int val, string label)> Options;
+    public List<(int val, string label, string color)> Options;
     public string OptionSetDisplayName;
     public bool IsGlobalOptionSet;
 }
