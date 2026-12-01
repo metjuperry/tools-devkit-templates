@@ -239,13 +239,14 @@ foreach (var a in attrs)
     }
 
     // Lookups: the navigation property a "@odata.bind" sets, as the Power Apps CLI writes it, and the
-    // tables the lookup can point at (Dataverse's Targets), which the CLI's schema leaves out
+    // tables the lookup can point at (Dataverse's Targets). The CLI's schema has no targets, so they go
+    // under our own x-talxis- key rather than one in Microsoft's x-ms- namespace that could clash later
     if (a.Type == "lookup" || a.Type == "customer")
     {
         if (lookupNavigationProperties.TryGetValue(a.LogicalName, out var navigationProperties))
             prop["x-ms-dataverse-navigation-properties"] = new JsonArray(navigationProperties.Select(n => (JsonNode)n).ToArray());
         if (lookupTargets.TryGetValue(a.LogicalName, out var targets))
-            prop["x-ms-dataverse-targets"] = new JsonArray(targets.Select(t => (JsonNode)t).ToArray());
+            prop["x-talxis-targets"] = new JsonArray(targets.Select(t => (JsonNode)t).ToArray());
     }
 
     // Option set fields
